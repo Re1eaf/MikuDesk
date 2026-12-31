@@ -1,0 +1,116 @@
+name: Release MikuDesk
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions: {}
+
+jobs:
+  build:
+    if: github.event.created && !github.event.deleted
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+      commit: ${{ steps.package.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and run the desktop tests
+        shell: pwsh
+        run: ./test.ps1
+
+      - name: Check the tag and executable
+        id: package
+        shell: pwsh
+        run: |
+          $exe = Get-Item -LiteralPath ./bin/MikuDesk.exe
+          $version = [Reflection.AssemblyName]::GetAssemblyName($exe.FullName).Version
+          $expected = 'v' + $version.ToString(3)
+          if ($version.Revision -ne 0 -or $env:GITHUB_REF_NAME -cne $expected -or
+              $exe.VersionInfo.FileVersion -cne $version.ToString()) {
+            throw "Tag $env:GITHUB_REF_NAME must match assembly $version and file $($exe.VersionInfo.FileVersion)."
+          }
+          $hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: bin/MikuDesk.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: mikudesk-stable-releases
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+
+      - name: Verify uploads in a draft before publishing
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_SHA256: ${{ needs.build.outputs.sha256 }}
+          BUILD_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $format = '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if ($tag -cnotmatch $format) { throw "Invalid release tag $tag." }
+          $hash = (Get-FileHash -LiteralPath MikuDesk.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -cne $env:BUILD_SHA256) { throw 'The artifact changed after testing.' }
+          "$hash  MikuDesk.exe" | Set-Content -LiteralPath SHA256SUMS.txt -Encoding ascii
+
+          $api = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $ref = (Invoke-RestMethod "$api/git/ref/tags/$tag" -Headers $headers).object
+          if ($ref.type -eq 'tag') {
+            $ref = (Invoke-RestMethod "$api/git/tags/$($ref.sha)" -Headers $headers).object
+          }
+          if ($ref.type -ne 'commit' -or $ref.sha -cne $env:BUILD_COMMIT) {
+            throw "Tag $tag no longer points to the tested commit."
+          }
+          $latest = Invoke-RestMethod "$api/releases/latest" -Headers $headers -SkipHttpErrorCheck -StatusCodeVariable status
+          if ($status -eq 200) {
+            if ($latest.tag_name -cnotmatch $format -or
+                [version]$tag.Substring(1) -le [version]$latest.tag_name.Substring(1)) {
+              throw "Refusing to replace $($latest.tag_name) with $tag."
+            }
+          } elseif ($status -ne 404) {
+            throw "Cannot determine the current release (HTTP $status)."
+          }
+
+          $draft = @{
+            tag_name = $tag
+            target_commitish = $env:BUILD_COMMIT
+            name = "MikuDesk $tag"
+            draft = $true
+            body = 'Windows 单文件版。下载 MikuDesk.exe，放在可写目录后双击运行。已支持应用内更新的版本可从设置检查更新。'
+          } | ConvertTo-Json
+          $release = Invoke-RestMethod "$api/releases" -Method Post -Headers $headers -Body $draft -ContentType 'application/json; charset=utf-8'
+          $upload = $release.upload_url.Split('{')[0]
+          foreach ($file in 'MikuDesk.exe', 'SHA256SUMS.txt') {
+            $asset = Invoke-RestMethod "${upload}?name=$file" -Method Post -Headers $headers -InFile $file -ContentType 'application/octet-stream'
+            $expected = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+            if ($asset.state -ne 'uploaded' -or $asset.name -cne $file -or $asset.digest -ne "sha256:$expected") {
+              throw "Verification failed for $file. Check the unpublished draft."
+            }
+          }
+          $result = Invoke-RestMethod "$api/releases/$($release.id)" -Method Patch -Headers $headers -ContentType 'application/json' -Body '{"draft":false,"make_latest":"true"}'
+          Write-Output $result.html_url
